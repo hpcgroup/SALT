@@ -1,0 +1,662 @@
+From 9775dd44470f16623c45a3aa5ce440a97b88c0e7 Mon Sep 17 00:00:00 2001
+From: Cunyang Wei <cunyang@umd.edu>
+Date: Sun, 15 Mar 2026 11:43:34 -0700
+Subject: [PATCH] Local Megatron-LM changes
+
+---
+ .gitignore                                    |   4 +-
+ get_rank.sh                                   |  22 ++
+ .../core/dist_checkpointing/exchange_utils.py |   2 +-
+ .../strategies/filesystem_async.py            |   8 +-
+ .../core/dist_checkpointing/validation.py     |   2 +-
+ megatron/core/tensor_parallel/mappings.py     | 200 ++++++++++++++++--
+ .../core/transformer/moe/token_dispatcher.py  |  10 +-
+ pretrain_gpt.py                               |  81 +++++++
+ run_moe16.sh                                  | 154 ++++++++++++++
+ 9 files changed, 458 insertions(+), 25 deletions(-)
+ create mode 100755 get_rank.sh
+ create mode 100644 run_moe16.sh
+
+diff --git a/.gitignore b/.gitignore
+index d03d68dfb..3faff1e56 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,4 +14,6 @@ onelogger.log
+ onelogger.err
+ .venv
+ test_cases/
+-runs/
+\ No newline at end of file
++runs/
++train_moe_perlmutter.sh
++script/
+\ No newline at end of file
+diff --git a/get_rank.sh b/get_rank.sh
+new file mode 100755
+index 000000000..fd7fd1163
+--- /dev/null
++++ b/get_rank.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++
++# 设置分布式训练环境变量
++export RANK=${SLURM_PROCID:-0}
++export WORLD_SIZE=${SLURM_NTASKS:-1}
++export LOCAL_RANK=0  # 重要：如果每个进程只看到一个GPU，local_rank应该是0
++export LOCAL_WORLD_SIZE=${SLURM_NTASKS_PER_NODE:-1}
++
++# 设置主节点信息
++export MASTER_ADDR=${SLURM_LAUNCH_NODE_IPADDR:-$(hostname)}
++export MASTER_PORT=${MASTER_PORT:-29500}
++
++# 方案2：每个进程只看到自己的GPU
++export CUDA_VISIBLE_DEVICES=${SLURM_LOCALID:-0}
++
++# 输出调试信息
++echo "Rank: $RANK, World Size: $WORLD_SIZE, Local Rank: $LOCAL_RANK"
++echo "Master: $MASTER_ADDR:$MASTER_PORT"
++echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"
++
++# 执行传入的命令
++exec "$@"
+diff --git a/megatron/core/dist_checkpointing/exchange_utils.py b/megatron/core/dist_checkpointing/exchange_utils.py
+index def79fb77..2f7914490 100644
+--- a/megatron/core/dist_checkpointing/exchange_utils.py
++++ b/megatron/core/dist_checkpointing/exchange_utils.py
+@@ -63,7 +63,7 @@ class ShardDistribution(NamedTuple):
+ def _shard_size(sh_ten: ShardedTensor):
+     """Returns size in bytes of a given sharded tensor."""
+     if sh_ten.flattened_range is None:
+-        numel = np.product(sh_ten.local_shape)
++        numel = np.prod(sh_ten.local_shape)
+     else:
+         numel = sh_ten.flattened_range.stop - sh_ten.flattened_range.start
+     return numel * torch._utils._element_size(sh_ten.dtype)
+diff --git a/megatron/core/dist_checkpointing/strategies/filesystem_async.py b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
+index a8e759608..cbebda56c 100644
+--- a/megatron/core/dist_checkpointing/strategies/filesystem_async.py
++++ b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
+@@ -51,7 +51,13 @@ def _get_write_results_queue():
+     global _results_queue
+     if _results_queue is None:
+         ctx = mp.get_context("spawn")
+-        _results_queue = ctx.Manager().Queue()
++        try:
++            _results_queue = ctx.Manager().Queue()
++        except (EOFError, OSError):
++            logger.warning(
++                "Falling back to SimpleQueue because Manager queue creation failed; async checkpoint writes will run in-process."
++            )
++            _results_queue = ctx.SimpleQueue()
+     return _results_queue
+ 
+ 
+diff --git a/megatron/core/dist_checkpointing/validation.py b/megatron/core/dist_checkpointing/validation.py
+index 0962052a0..10068efd3 100644
+--- a/megatron/core/dist_checkpointing/validation.py
++++ b/megatron/core/dist_checkpointing/validation.py
+@@ -509,7 +509,7 @@ def _validate_sharding_for_key_flattened(tensors_by_shard):
+         all_slices.append((sharding.flattened_range.start, sharding.flattened_range.stop))
+ 
+     starts, stops = map(np.asarray, zip(*sorted(all_slices)))
+-    expected_size = np.product(local_shape)
++    expected_size = np.prod(local_shape)
+     if starts[0] != 0 or stops[-1] != expected_size or not np.all(starts[1:] == stops[:-1]):
+         raise CheckpointingException(
+             f"Flattened ranges dont cover the whole shard {tensors_by_shard[0]} of size {expected_size}. Ranges: {(starts, stops)}"
+diff --git a/megatron/core/tensor_parallel/mappings.py b/megatron/core/tensor_parallel/mappings.py
+index 9ff69c9dc..20cfce0df 100644
+--- a/megatron/core/tensor_parallel/mappings.py
++++ b/megatron/core/tensor_parallel/mappings.py
+@@ -416,19 +416,124 @@ class _ReduceScatterToTensorParallelRegion(torch.autograd.Function):
+         """Backward function."""
+         return _gather_along_last_dim(grad_output, ctx.group), None
+ 
++import torch
++import csv
++import time
++import os
++from threading import Lock
++from datetime import datetime
++import mpi4py.MPI as MPI
++import numpy as np
++from pccl.build_kernels import build as build_pccl
++from pccl.all_to_allv_highly_skew import all_to_allv_withcomm, _all_to_allv
++from pccl.process_groups import ProcessGroups
++import torch.distributed as dist
++
++_csv_lock = Lock()
+ 
+ class _AllToAll(torch.autograd.Function):
+     @staticmethod
+-    def forward(ctx, group, input, output_split_sizes, input_split_sizes):
++    def _log_alltoall_info(direction, group, input_tensor, output_tensor, 
++                          output_split_sizes, input_split_sizes):
++
++        try:
++            group_rank = group.rank()
++            world_size = group.size()
++            global_rank = torch.distributed.get_rank()
++            
++            input_shape = list(input_tensor.shape)
++            input_numel = input_tensor.numel()
++            input_size_bytes = input_tensor.element_size() * input_numel
++            
++            if output_tensor is not None:
++                output_shape = list(output_tensor.shape)
++                output_numel = output_tensor.numel()
++                output_size_bytes = output_tensor.element_size() * output_numel
++            else:
++                output_shape = input_shape
++                output_numel = input_numel
++                output_size_bytes = input_size_bytes
++            
++            timestamp = time.time()
++            log_data = {
++                'direction': direction,  # 'forward' or 'backward'
++                'group_rank': group_rank,
++                'global_rank': global_rank,
++                'input_shape': str(input_shape),
++                'input_size_mb': input_size_bytes / (1024 * 1024),
++                'output_shape': str(output_shape),
++                'output_size_mb': output_size_bytes / (1024 * 1024),
++                'output_split_sizes': str(output_split_sizes) if output_split_sizes is not None else 'None',
++                'input_split_sizes': str(input_split_sizes) if input_split_sizes is not None else 'None'
++            }
++
++            dst_rank = 0
++            if group_rank == dst_rank:
++                gathered_logs = [None] * world_size
++                torch.distributed.gather_object(log_data, gathered_logs, dst=dst_rank, group=group)
++
++                world_size = dist.get_world_size(group)
++                csv_filename = 'moe_alltoall_%d.csv' % world_size
++                # csv_filename = 'moe_alltoall_1000.csv'
++                with _csv_lock:
++                    file_exists = os.path.exists(csv_filename)
++                    with open(csv_filename, 'a', newline='') as csvfile:
++                        fieldnames = [
++                            'direction', 'group_rank', 'global_rank',
++                            'input_shape', 'input_size_mb',
++                            'output_shape', 'output_size_mb',
++                            'output_split_sizes', 'input_split_sizes',
++                        ]
++                        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
++                        if not file_exists:
++                            writer.writeheader()
++                        writer.writerows(gathered_logs)
++            else:
++                torch.distributed.gather_object(log_data, None, dst=dst_rank, group=group)
++                    
++        except Exception as e:
++            print(f"Error logging AllToAll info: {e}")
++
++    @staticmethod
++    def forward(ctx, group, input, output_split_sizes, input_split_sizes, comm_matrix_rows, log_direction='forward'):
+         """Forward function."""
+         ctx.group = group
+         ctx.output_split_sizes = output_split_sizes
+         ctx.input_split_sizes = input_split_sizes
++        ctx.comm_matrix_rows = comm_matrix_rows
+ 
+         world_size = group.size()
+         # Bypass the function if we are using only 1 GPU.
+-        if world_size == 1:
+-            return input
++        # if world_size == 1:
++        #     return input
++
++        # Run a consistency check at the start of the function: rank 0 gathers
++        # input_split_sizes from all ranks, sums them column-wise to get the
++        # global token count for each receiving EP rank, and compares that
++        # against the row sums of comm_matrix_rows.
++        # try:
++        #     if comm_matrix_rows is not None and input_split_sizes is not None:
++        #         # Normalize input_split_sizes to a Python list
++        #         if isinstance(input_split_sizes, torch.Tensor):
++        #             local_input_splits = input_split_sizes.detach().cpu().tolist()
++        #         else:
++        #             local_input_splits = list(input_split_sizes)
++
++        #         dst_rank = 0
++        #         if group.rank() == dst_rank:
++        #             gathered_splits = [None] * world_size
++        #             torch.distributed.gather_object(local_input_splits, gathered_splits, dst=dst_rank, group=group)
++        #             import numpy as _np
++        #             splits_mat = _np.array(gathered_splits, dtype=_np.int64)  # [world_size, ep_size]
++        #             print(log_direction)
++        #             print(f"comm_matrix_rows = {comm_matrix_rows}")
++        #             print(f"splits_mat = {splits_mat}")
++        #         else:
++        #             torch.distributed.gather_object(local_input_splits, None, dst=dst_rank, group=group)
++        # except Exception as _e:
++        #     # Validation failures do not affect training; only log a warning
++        #     if torch.distributed.get_rank() == 0:
++        #         print(f"[AllToAll] Validation error: {_e}")
+ 
+         input = input.contiguous()
+         if output_split_sizes is None:
+@@ -441,24 +546,85 @@ class _AllToAll(torch.autograd.Function):
+                 dtype=input.dtype,
+                 device=torch.cuda.current_device(),
+             )
+-        torch.distributed.all_to_all_single(
+-            output,
+-            input,
+-            output_split_sizes=output_split_sizes,
+-            input_split_sizes=input_split_sizes,
+-            group=group,
+-        )
++        
++        # log_direction default is 'forward'
++        # _AllToAll._log_alltoall_info(log_direction, group, input, output, 
++        #                             output_split_sizes, input_split_sizes)
++
++        torch.cuda.synchronize()
++        global _pccl_process_group
++        try:
++            _pccl_process_group
++        except NameError:
++            _pccl_process_group = None
++        if '_pccl_process_group' not in globals() or _pccl_process_group is None:
++
++            if dist.get_rank() == 0:
++                print("Building PCCL C++ kernels...")
++                build_pccl()
++                MPI.COMM_WORLD.Barrier()
++            else:
++                MPI.COMM_WORLD.Barrier()
++                build_pccl()
++            num_gpus_per_node = 4
++            num_nodes = dist.get_world_size() // num_gpus_per_node
++            _pccl_process_group = ProcessGroups(
++                intra_group_size=num_gpus_per_node,
++                inter_group_size=num_nodes,
++                inner_group_backend="nccl",
++                outer_group_backend="nccl",
++                create_inner_mpi_group=True
++            )
++        
++        
++        if input.dim() == 1 and output.dim() == 1: # SALT version
++        # if True: # baseline version
++            torch.distributed.all_to_all_single(
++                output,
++                input,
++                output_split_sizes=output_split_sizes,
++                input_split_sizes=input_split_sizes,
++                group=group,
++            )
++            torch.cuda.synchronize()
++        else:
++            if input.dim() != 2 or output.dim() != 2:
++                raise AssertionError("_AllToAll only supports 1D or 2D tensors in this path")
++            
++            # Call PCCL's three-stage load-balanced all_to_allv_2D
++            # Note: mpi4py does not allow requires_grad when exporting GPU
++            # tensor buffers through DLPack, so detach() is required.
++            # if dist.get_rank() == 0:
++            #     print(comm_matrix_rows)
++            all_to_allv_withcomm(
++                output_tensor=output.detach(),
++                input_tensor=input.detach(),
++                sendcounts=input_split_sizes,
++                recvcounts=output_split_sizes,
++                group=_pccl_process_group,
++                async_op=False,
++                use_pccl_cpp_backend=True,
++                algorithm="spread_out",
++                comm_matrix_rows=comm_matrix_rows
++            )
++            torch.cuda.synchronize()
++            
+         return output
+ 
+     @staticmethod
+     def backward(ctx, *grad_output):
+         """Backward function."""
+-        return (
+-            None,
+-            _AllToAll.apply(ctx.group, *grad_output, ctx.input_split_sizes, ctx.output_split_sizes),
+-            None,
+-            None,
++        transposed_comm = ctx.comm_matrix_rows.T if ctx.comm_matrix_rows is not None else None
++        grad_input = _AllToAll.apply(
++            ctx.group,
++            *grad_output,
++            ctx.input_split_sizes,
++            ctx.output_split_sizes,
++            transposed_comm,
++            'backward',
+         )
++        # Return gradients for inputs of forward: (group, input, output_split_sizes, input_split_sizes, comm_matrix_rows)
++        return (None, grad_input, None, None, None)
+ 
+ 
+ # -----------------
+@@ -532,10 +698,10 @@ def reduce_scatter_last_dim_to_tensor_parallel_region(input_, group=None):
+     return _ReduceScatterToTensorParallelRegion.apply(input_, group)
+ 
+ 
+-def all_to_all(group, input_, output_split_sizes_=None, input_split_sizes=None):
++def all_to_all(group, input_, output_split_sizes_=None, input_split_sizes=None, comm_matrix_rows=None):
+     """Wrapper for autograd function"""
+     assert group is not None, "group should not be None"
+-    return _AllToAll.apply(group, input_, output_split_sizes_, input_split_sizes)
++    return _AllToAll.apply(group, input_, output_split_sizes_, input_split_sizes, comm_matrix_rows)
+ 
+ 
+ def all_to_all_sp2hp(input_, group=None):
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+index b10b051ae..fb5d110f2 100644
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -372,7 +372,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+             assert (
+                 self.local_expert_indices[i] == self.local_expert_indices[i + 1] - 1
+             ), "local_expert_indices must be continuous"
+-
++        self.comm_matrix_rows = None
+         # [ep_size]. Represents the number of tokens sent by the current rank to other
+         # EP ranks.
+         self.input_splits = None
+@@ -501,6 +501,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+             num_global_tokens_per_local_expert = num_global_tokens_per_expert[
+                 :, :, self.local_expert_indices[0] : self.local_expert_indices[-1] + 1
+             ].contiguous()
++            self.comm_matrix_rows = num_global_tokens_per_expert[0].cpu().numpy()
++            self.comm_matrix_rows = self.comm_matrix_rows
+             # [tp_size, ep_size, num_local_experts] -> [tp_size, ep_size]
+             num_global_tokens_per_rank = num_global_tokens_per_local_expert.sum(axis=2)
+             # [tp_size, ep_size] -> [ep_size]
+@@ -619,10 +621,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+             "before_ep_alltoall", self.tokens_per_expert
+         )
+         global_input_tokens = all_to_all(
+-            self.ep_group, permutated_local_input_tokens, self.output_splits, self.input_splits
++            self.ep_group, permutated_local_input_tokens, self.output_splits, self.input_splits, self.comm_matrix_rows
+         )
+         global_probs = all_to_all(
+-            self.ep_group, permuted_probs, self.output_splits, self.input_splits
++            self.ep_group, permuted_probs, self.output_splits, self.input_splits, self.comm_matrix_rows
+         )
+ 
+         return global_input_tokens, global_probs
+@@ -763,7 +765,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+         # Perform expert parallel AlltoAll communication
+         # hidden_states: [SEQL, H] -> [SEQL, H/TP]
+         permutated_local_input_tokens = all_to_all(
+-            self.ep_group, hidden_states, self.input_splits, self.output_splits
++            self.ep_group, hidden_states, self.input_splits, self.output_splits, self.comm_matrix_rows.T
+         )
+         return permutated_local_input_tokens
+ 
+diff --git a/pretrain_gpt.py b/pretrain_gpt.py
+index 77346348e..611d0c00b 100644
+--- a/pretrain_gpt.py
++++ b/pretrain_gpt.py
+@@ -5,6 +5,7 @@
+ import datetime
+ import os
+ import torch
++from torch.profiler import profile, schedule, ProfilerActivity, tensorboard_trace_handler
+ 
+ from functools import partial
+ from typing import List, Optional, Tuple, Union
+@@ -320,6 +321,78 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
+     return output_tensor, partial(loss_func, loss_mask, model=model)
+ 
+ 
++# Global profiler instance
++_profiler = None
++_profiler_iter = 0
++_profiler_initialized = False
++PROFILE_WAIT_ITERS = 0
++PROFILE_WARMUP_ITERS = 2000
++PROFILE_ACTIVE_ITERS = 5
++_profiler_total_steps = PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS + PROFILE_ACTIVE_ITERS
++
++def setup_profiler():
++    """Setup torch profiler to capture iterations 2000-2005."""
++    global _profiler, _profiler_initialized
++
++    if _profiler_initialized:
++        return
++
++    _profiler_initialized = True
++    args = get_args()
++
++    # Enable profiler on all ranks, each saves to its own JSON file
++    rank = torch.distributed.get_rank()
++    os.makedirs('./profile1', exist_ok=True)
++
++    def trace_handler(prof):
++        """Custom trace handler to save directly as megatron_{rank}.json"""
++        output_file = f'./profile1/megatron_{rank}.json'
++        prof.export_chrome_trace(output_file)
++        if rank == 0:
++            print_rank_0(f">>> Profiler trace saved to {output_file}")
++
++    _profiler = profile(
++        activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
++        schedule=schedule(
++            wait=PROFILE_WAIT_ITERS,
++            warmup=PROFILE_WARMUP_ITERS,       # warmup 1999 次（迭代 1-1999）
++            active=PROFILE_ACTIVE_ITERS,       # 采集迭代 2000-2005（6 次）
++            repeat=1
++        ),
++        on_trace_ready=trace_handler,
++        record_shapes=True,
++        profile_memory=True,
++        with_stack=True
++    )
++    _profiler.start()
++    print_rank_0(
++        f">>> Profiler started on all ranks: warmup={PROFILE_WARMUP_ITERS} iters, "
++        f"active={PROFILE_ACTIVE_ITERS} iters, "
++        f"start_iter={PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS + 1}, "
++        "output=./profile1/megatron_<rank>.json"
++    )
++
++def step_profiler():
++    """Step the profiler and stop it after completion."""
++    global _profiler, _profiler_iter, _profiler_total_steps
++
++    # Lazy initialization on first call
++    if not _profiler_initialized:
++        setup_profiler()
++
++    if _profiler is not None:
++        _profiler_iter += 1
++        _profiler.step()
++
++        # Stop profiler after warmup + active iterations
++        if _profiler_iter >= _profiler_total_steps:
++            rank = torch.distributed.get_rank()
++            _profiler.stop()
++            if rank == 0:
++                print_rank_0(f">>> Profiler stopped after {_profiler_iter} iterations on all ranks")
++            _profiler = None
++
++
+ def is_dataset_built_on_rank():
+     return (
+         parallel_state.is_pipeline_first_stage(ignore_virtual=True)
+@@ -383,6 +456,14 @@ def train_valid_test_datasets_provider(train_val_test_num_samples):
+     return train_ds, valid_ds, test_ds
+ 
+ 
++def forward_step_with_profiler(data_iterator, model: GPTModel, return_schedule_plan: bool = False):
++    """Forward step wrapper that includes profiler stepping."""
++    # Step the profiler at each iteration
++    step_profiler()
++    # Call the original forward step
++    return forward_step(data_iterator, model, return_schedule_plan)
++
++
+ if __name__ == "__main__":
+ 
+     # Temporary for transition to core datasets
+diff --git a/run_moe16.sh b/run_moe16.sh
+new file mode 100644
+index 000000000..a952b6477
+--- /dev/null
++++ b/run_moe16.sh
+@@ -0,0 +1,154 @@
++#!/bin/bash
++#SBATCH -C gpu
++#SBATCH -q regular
++#SBATCH -t 00:30:00
++#SBATCH -N 4
++#SBATCH --gpus-per-node=4
++#SBATCH --ntasks-per-node=4
++#SBATCH -J megatron_two_node_moe_fixed
++#SBATCH -o pccl16.out
++
++# Load modules
++module load nccl/2.24.3
++module load cudatoolkit/12.4
++module load PrgEnv-gnu cray-mpich/8.1.33 craype-accel-nvidia80
++module swap gcc-native gcc-native/13.2
++
++export LD_LIBRARY_PATH=/global/common/software/nersc9/nccl/2.24.3/lib:$LD_LIBRARY_PATH
++export CPATH=/global/common/software/nersc9/nccl/2.24.3/include:$CPATH
++export LIBRARY_PATH=/global/common/software/nersc9/nccl/2.24.3/lib:$LIBRARY_PATH
++
++export LD_LIBRARY_PATH=/global/common/software/nersc9/cudnn/9.5.0-cuda12/lib:$LD_LIBRARY_PATH
++export CPATH=/global/common/software/nersc9/cudnn/9.5.0-cuda12/include:$CPATH
++export LIBRARY_PATH=/global/common/software/nersc9/cudnn/9.5.0-cuda12/lib:$LIBRARY_PATH
++
++export WORK_DIR=$SCRATCH/benchmark
++
++# Activate the virtual environment
++source $SCRATCH/benchmark/megatron_env/bin/activate
++
++# Basic environment variables
++export CUDA_DEVICE_MAX_CONNECTIONS=1
++export PYTHONPATH=$WORK_DIR/Megatron-LM:$PYTHONPATH
++
++# NCCL optimization settings for two nodes
++export NCCL_NET_GDR_LEVEL=PHB
++export NCCL_CROSS_NIC=1
++export NCCL_SOCKET_IFNAME=hsn
++export NCCL_NET="AWS Libfabric"
++export MPICH_GPU_SUPPORT_ENABLED=1
++
++# Two-node communication optimizations
++# export NCCL_TIMEOUT=1800  # 30-minute timeout
++# export NCCL_DEBUG=WARN
++# export NCCL_TREE_THRESHOLD=0
++# export NCCL_MIN_NCHANNELS=8
++# export NCCL_MAX_NCHANNELS=16
++
++# disabling rendezvous mode
++export FI_CXI_RDZV_THRESHOLD=0
++export FI_CXI_RDZV_GET_MIN=0
++export FI_CXI_RDZV_EAGER_SIZE=0 
++
++# mapping GPUs to NICs and processes correctly
++export MPICH_OFI_NIC_POLICY="USER"
++export MPICH_OFI_NIC_MAPPING="0:3; 1:2; 2:1; 3:0"
++export CUDA_VISIBLE_DEVICES=3,2,1,0
++export CPU_MASK="--cpu-bind=cores"
++
++# make FI output useful information
++export MPICH_OFI_VERBOSE=1
++export MPICH_OFI_NIC_VERBOSE=1
++export MPICH_GPU_ALLREDUCE_USE_KERNEL=1
++
++## Compute node and GPU counts
++export NNODES=$SLURM_JOB_NUM_NODES
++export GPUS_PER_NODE=4
++export GPUS=$(( NNODES * GPUS_PER_NODE )) 
++
++## PyTorch distributed variables
++export MASTER_ADDR=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n 1)
++export MASTER_PORT=29500
++export WORLD_SIZE=$GPUS
++
++# Data and checkpoint paths
++DATA_PATH=$WORK_DIR/data/wikitext-103_text_document
++CHECKPOINT_PATH=$WORK_DIR/checkpoints_two_node_moe_fixed
++TENSORBOARD_DIR=$WORK_DIR/tensorboard_two_node_moe_fixed
++VOCAB_FILE=$WORK_DIR/data/gpt2-vocab.json
++MERGE_FILE=$WORK_DIR/data/gpt2-merges.txt
++
++mkdir -p $CHECKPOINT_PATH
++mkdir -p $TENSORBOARD_DIR
++
++# Run training
++cd $WORK_DIR/Megatron-LM
++
++export CXX=CC 
++export CC=cc
++export PYTHONPATH="$PYTHONPATH:path/to/salt/alltoallv"
++
++
++srun -C gpu -N $NNODES -n $GPUS -c 32 $CPU_MASK \
++    --gpus-per-node=4 ./get_rank.sh \
++    python -u \
++    pretrain_gpt.py \
++    --num-experts 16 \
++    --moe-router-topk 2 \
++    --hidden-size 4096 \
++    --seq-length 4096 \
++    --ffn-hidden-size 4096 \
++    --num-layers 4 \
++    --num-attention-heads 32 \
++    --micro-batch-size 1 \
++    --global-batch-size 16 \
++    --tensor-model-parallel-size 1 \
++    --pipeline-model-parallel-size 1 \
++    --expert-model-parallel-size 16 \
++    --train-iters 10 \
++    --max-position-embeddings 32768 \
++    --lr 1.5e-4 \
++    --lr-decay-iters 180 \
++    --lr-decay-style cosine \
++    --min-lr 1.0e-5 \
++    --weight-decay 0.1 \
++    --lr-warmup-iters 20 \
++    --clip-grad 1.0 \
++    --bf16 \
++    --disable-bias-linear \
++    --init-method-std 0.01 \
++    --attention-dropout 0.0 \
++    --hidden-dropout 0.0 \
++    --normalization LayerNorm \
++    --position-embedding-type rope \
++    --swiglu \
++    --untie-embeddings-and-output-weights \
++    --group-query-attention \
++    --num-query-groups 8 \
++    --no-masked-softmax-fusion \
++    --no-position-embedding \
++    --rotary-base 1000000 \
++    --transformer-impl local \
++    --no-persist-layer-norm \
++    --moe-router-load-balancing-type aux_loss \
++    --moe-aux-loss-coeff 1e-2 \
++    --moe-token-dispatcher-type alltoall \
++    --moe-grouped-gemm \
++    --use-distributed-optimizer \
++    --sequence-parallel \
++    --data-path $DATA_PATH \
++    --vocab-file $VOCAB_FILE \
++    --merge-file $MERGE_FILE \
++    --tokenizer-type GPT2BPETokenizer \
++    --split 100,0,0 \
++    --log-interval 1 \
++    --save-interval 200 \
++    --eval-interval 100 \
++    --eval-iters 50 \
++    --no-load-optim \
++    --no-load-rng \
++    --tensorboard-dir $TENSORBOARD_DIR \
++    --distributed-backend nccl
++
++echo "=== Training completed ==="
++echo "===================="
+-- 
+2.51.0
+

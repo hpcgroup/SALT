@@ -1,4 +1,4 @@
-## Perlmutter Instructions
+This library is developed based on [PCCL](https://github.com/hpcgroup/pccl-reproducer-ipdps26). We follow their communication-group construction approach and extend it to develop Alltoallv support.
 
 ### Preparing the environment
 The following will create a python virtual environment with all the required dependencies. It will also build the aws-ofi-plugin. The only thing you need 

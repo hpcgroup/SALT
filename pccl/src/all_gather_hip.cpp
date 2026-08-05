@@ -26,7 +26,7 @@ void recursiveDoublingAllGatherGPU(void* output,
     assert(total_elems % size == 0 && "Input tensor size must be divisible by number of processes");
     int block_size = total_elems / size;
 
-    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto stream = at::cuda::getCurrentCUDAStream();
 
     // Copy local input into its designated block in the output buffer.
     CUDA_CHECK(hipMemcpyAsync(static_cast<char*>(output) + rank * block_size, 

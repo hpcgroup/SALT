@@ -15,15 +15,16 @@ from torch.utils import cpp_extension
 # extra_cuda_cflags below
 os.environ["TORCH_CUDA_ARCH_LIST"] = ""
 
-BUILT=False
+BUILT = False
+_PCCL_CPP = None
 
 import mpi4py
 
 def build():
     # Check if cuda 11 is installed for compute capability 8.0
-    global BUILT 
+    global BUILT, _PCCL_CPP
     if BUILT:
-        return
+        return _PCCL_CPP
     cc_flag = []
     if torch.version.hip is None:
         _, bare_metal_major, bare_metal_minor = _get_cuda_bare_metal_version(
@@ -70,24 +71,39 @@ def build():
         )
 
     
+    # Frontier: do not hard-code a ROCm version. Take it from the running torch
+    # (cpp_extension.ROCM_HOME), falling back to $ROCM_PATH. Hard-coding 6.2.4
+    # silently mixes headers from one ROCm with a torch built against another.
     if torch.version.hip is not None:
-        extra_include_paths=["/opt/rocm-6.2.4/include"]
+        rocm_home = (cpp_extension.ROCM_HOME
+                     or os.environ.get("ROCM_PATH")
+                     or "/opt/rocm")
+        # compat_include supplies an nccl.h that forwards to <rccl/rccl.h>;
+        # hipify does not rewrite #include "nccl.h" and ROCm ships no nccl.h.
+        extra_include_paths=[
+            os.path.join(str(pathlib.Path(__file__).parent.absolute()),
+                         "compat_include"),
+            os.path.join(rocm_home, "include"),
+        ]
     else:
         extra_include_paths=[]
 
     mpi4py_incl_path = mpi4py.get_include()
     extra_include_paths.append(mpi4py_incl_path)
     extra_include_paths.append(os.path.join(str(pathlib.Path(__file__).parent.absolute()), "include"))
-    extra_include_paths.append("/user-environment/linux-sles15-neoverse_v2/gcc-13.3.0/nccl-2.22.3-1-ezh5r737iyiiphijbxgzeunqu6hlbeja/include")
 
     if torch.version.hip is not None:
          extra_cuda_flags = ['-D__HIP_NO_HALF_OPERATORS__=1',
-                            '-D__HIP_ROCclr__', 
-                            '-D__HIP_ARCH_GFX90A__=1', 
+                            '-D__HIP_ROCclr__',
+                            '-D__HIP_ARCH_GFX90A__=1',
                             '-x hip',
+                            '--offload-arch=gfx90a',
                             ]
-         extra_link_flags = ['-lamdhip64', 
-                             '-L/opt/rocm-6.2.4/lib']
+         # On ROCm the library is librccl.so -- there is no libnccl.so. The
+         # nccl* API names come from <rccl.h>, so the CUDA path's -lnccl has no
+         # ROCm equivalent and must become -lrccl.
+         extra_link_flags = ['-lamdhip64', '-lrccl',
+                             '-L' + os.path.join(rocm_home, "lib")]
          extra_c_flags = []
     else:
          extra_cuda_flags = ['-U__CUDA_NO_HALF_OPERATORS__',
@@ -109,7 +125,7 @@ def build():
 
    
 
-    pccl = _cpp_extention_load_helper(
+    _PCCL_CPP = _cpp_extention_load_helper(
         "pccl",
         sources, 
         extra_c_flags,
@@ -117,6 +133,23 @@ def build():
         extra_include_paths, 
         extra_link_flags)
     BUILT = True
+    return _PCCL_CPP
+
+
+def get_pccl_extension():
+    """Return the C++ extension loaded by :func:`build`.
+
+    The Python package and the compiled extension are both named ``pccl``.
+    Importing ``pccl`` from inside the package therefore returns the package,
+    not the extension.  Keep and use the module object returned by
+    ``cpp_extension.load`` instead.
+    """
+    if _PCCL_CPP is None:
+        raise RuntimeError(
+            "PCCL C++ extension is not loaded; call pccl.build_kernels.build() "
+            "before enabling the C++ backend"
+        )
+    return _PCCL_CPP
 
 def _get_cuda_bare_metal_version(cuda_dir):
     raw_output = subprocess.check_output([cuda_dir + "/bin/nvcc", "-V"],

@@ -5,12 +5,22 @@
 #include <hip/hip_runtime.h>
 #include <iostream>
 #include <ATen/hip/HIPContext.h>
+#include "nccl_hip.h"
 
 #define CUDA_CHECK(call) do { \
   hipError_t err = call; \
   if(err != hipSuccess) { \
       std::cerr << "CUDA error at " << __FILE__ << ":" << __LINE__ \
                 << " code=" << err << " \"" << hipGetErrorString(err) << "\"\n"; \
+      exit(1); \
+  } \
+} while(0)
+
+#define NCCL_CHECK(call) do { \
+  ncclResult_t result = call; \
+  if(result != ncclSuccess) { \
+      std::cerr << "NCCL error at " << __FILE__ << ":" << __LINE__ \
+                << " code=" << result << " \"" << ncclGetErrorString(result) << "\"\n"; \
       exit(1); \
   } \
 } while(0)

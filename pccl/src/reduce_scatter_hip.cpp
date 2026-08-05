@@ -27,7 +27,7 @@ void recursiveHalvingReduceScatterGPU(float* output,
 
     assert(total_elems % size == 0 && "Input tensor size must be divisible by number of processes");
     int block_size = total_elems / size;
-    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto stream = at::cuda::getCurrentCUDAStream();
 
     // copy the input into buf
     CUDA_CHECK(hipMemcpyAsync(buf, 
@@ -114,7 +114,7 @@ void ringReduceScatterGPU(float* output,
     assert(total_elems % size == 0 && "Input tensor size must be divisible by number of processes");
     int block_size = total_elems / size;
 
-    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto stream = at::cuda::getCurrentCUDAStream();
     hipEvent_t stream_sync_event;
     
     CUDA_CHECK(hipMemcpyAsync(d_buf, 

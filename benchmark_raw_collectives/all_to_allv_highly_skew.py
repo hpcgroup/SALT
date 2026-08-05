@@ -4,11 +4,13 @@ from torch.profiler import profile, record_function, ProfilerActivity
 from mpi4py import MPI
 import numpy as np
 import os
+import sys
 from argparse import ArgumentParser
 import csv
 from typing import List, Union, Dict
 from pccl import ProcessGroups
 from pccl.all_to_allv_highly_skew import all_to_allv_withcomm, _all_to_allv
+from pccl.unifiedv_a2a import _all_to_allv_unifiedv, role_for_matrix
 from pccl.build_kernels import build as build_pccl
 from benchmark_raw_collectives.utils import time_something, init, allclose
 
@@ -128,7 +130,7 @@ def parse_all_cycles_from_csv(csv_path: str, world_size: int, rank: int):
         return vals
 
     def is_cycle_valid(cycle):
-        """Check whether a cycle is valid (input_shape and output_shape are two numbers for all ranks)"""
+        """Admit only 2-D MoE payload calls, never 1-D schedule exchanges."""
         for rank_data in cycle.values():
             input_shape = rank_data.get('input_shape', '')
             output_shape = rank_data.get('output_shape', '')
@@ -268,7 +270,8 @@ if __name__ == "__main__":
                         type=str,
                         required=True,
                         help="specify the machine you are running on. Will be used to create folders")
-    parser.add_argument("--library", type=str, choices=["pccl", "mpi", "nccl"])
+    parser.add_argument("--library", type=str,
+                        choices=["pccl", "mpi", "nccl", "unifiedv"])
     parser.add_argument("--pccl-disable-cpp-backend",
                     dest="use_pccl_cpp_backend",
                     action="store_false",
@@ -285,19 +288,32 @@ if __name__ == "__main__":
     parser.add_argument("--profile",
                         action="store_true",
                         help="profile the alltoallv")
+    parser.add_argument("--size-mb",
+                        type=int,
+                        default=32,
+                        help="average payload MiB per rank (the captured trace is 64 MiB)")
 
     args = parser.parse_args()
 
-    # sizes = np.array([32, 64, 128, 256])  # MB
-    sizes = np.array([32])  # MB
+    if args.size_mb <= 0:
+        parser.error("--size-mb must be positive")
 
-    if args.use_pccl_cpp_backend:
+    # This switch controls PCCL's compiled backend, not the native MPI/RCCL or
+    # unifiedv arms.  Keep direct invocations consistent with the job wrapper.
+    if args.library != "pccl":
+        args.use_pccl_cpp_backend = False
+
+    sizes = np.array([args.size_mb])
+
+    if args.library == "pccl" and args.use_pccl_cpp_backend:
         if dist.get_rank() == 0:
             build_pccl()
-            MPI.COMM_WORLD.Barrier()
-        else:
-            MPI.COMM_WORLD.Barrier()
+        MPI.COMM_WORLD.Barrier()
+        if dist.get_rank() != 0:
             build_pccl()
+        MPI.COMM_WORLD.Barrier()
+        if dist.get_rank() == 0:
+            print("PCCL extension loaded on all ranks", flush=True)
 
     gpu_count, slurm_job_id = get_gpu_counts_and_job_id()
     algorithm = args.pccl_algorithm
@@ -309,8 +325,9 @@ if __name__ == "__main__":
                            inner_group_backend="nccl",
                         #    outer_group_backend="mpi", create_inner_mpi_group=True)
                            outer_group_backend="nccl", create_inner_mpi_group=True)
-        args.library += "_cpp" if args.use_pccl_cpp_backend else "_py"
-        args.library += f"_2D"
+        MPI.COMM_WORLD.Barrier()
+        if dist.get_rank() == 0:
+            print("PCCL 2-D communicators ready on all ranks", flush=True)
         function = all_to_allv_withcomm
         # function = all_to_allv_2D
     elif args.library == "mpi":
@@ -319,13 +336,20 @@ if __name__ == "__main__":
     elif args.library == "nccl":
         pg = None  # None is mapped to comm-world in torch.dist + nccl
         function = _all_to_allv
+    elif args.library == "unifiedv":
+        # Same communicator as the nccl arm (default torch group) so the two
+        # differ only in which collective runs, not in what they run over.
+        pg = None
+        function = _all_to_allv_unifiedv
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()
 
-    if args.use_pccl_cpp_backend:
-        args.library += "_cpp"
-        args.library += f"_{algorithm}"
+    library_label_parts = [args.library]
+    if args.library == "pccl":
+        backend_suffix = "cpp" if args.use_pccl_cpp_backend else "py"
+        library_label_parts.extend([backend_suffix, "2D", algorithm])
+    library_label = "_".join(library_label_parts)
 
     dtype = torch.bfloat16
     dtype_bytes = torch.tensor([], dtype=dtype).element_size()
@@ -333,11 +357,7 @@ if __name__ == "__main__":
     # Read/prepare CSV data schema for writing results (no pattern/size now)
     existing_data = {}
     base_columns = ["gpu_count"]
-    current_library_column = f"time_{args.library}"
-
-    if args.library == "pccl":
-        args.library += "_cpp" if args.use_pccl_cpp_backend else "_py"
-        args.library += f"_{algorithm}"
+    current_library_column = f"time_{library_label}"
 
     # Prepare output file path and load existing rows
     data_folder = f"./data/all_to_all/{args.machine}"
@@ -352,7 +372,8 @@ if __name__ == "__main__":
     total_cycles = len(cycles)
 
     if rank == 0:
-        print(f"Found {total_cycles} cycles in matrix.csv")
+        print(f"Found {total_cycles} 2-D MoE payload cycles in matrix.csv "
+              "(1-D token-count/schedule exchanges excluded)")
 
     # Fix dtype to bf16
     dtype = torch.bfloat16
@@ -403,10 +424,16 @@ if __name__ == "__main__":
 
                 # Gold standard: use 1D flattened reference implementation, passing element counts
                 if args.test:
+                    if rank == 0:
+                        print("Correctness reference: start", flush=True)
                     flat_sendcounts = [int(x) * hidden for x in sendcounts_rows_list]
                     flat_recvcounts = [int(x) * hidden for x in recvcounts_rows_list]
                     gold_input = input_tensor.view(-1)
                     output_tensor_gold = create_gold_standard_alltoallv(gold_input, flat_sendcounts, flat_recvcounts, args.library)
+                    torch.cuda.synchronize()
+                    MPI.COMM_WORLD.Barrier()
+                    if rank == 0:
+                        print("Correctness reference: complete", flush=True)
 
                 # Build the global communication matrix for the current cycle (in row counts, unscaled)
                 # Shape: [world_size, world_size]; row r is the input_split_sizes of rank r
@@ -457,9 +484,23 @@ if __name__ == "__main__":
                 if args.library.startswith("pccl"):
                     kwargs["algorithm"] = algorithm
                     kwargs["comm_matrix_rows"] = comm_matrix_rows
+                if args.library.startswith("unifiedv"):
+                    # Per-leg backend from the matrix, NOT from the `direction`
+                    # column: direction is forward/backward PASS, and a backward
+                    # pass contains the transposes of both legs. Uniform sends +
+                    # skewed receives = dispatch; the transpose = combine.
+                    kwargs["role"] = role_for_matrix(send_totals, recv_totals)
 
                 # Time and execute
-                if args.library.startswith("pccl"):
+                if args.library.startswith("unifiedv"):
+                    # 2D + row counts, exactly like the nccl arm: stateful_a2a
+                    # counts splits along dim 0 the same way torch does.
+                    func = _all_to_allv_unifiedv
+                    out_arg = output_tensor
+                    in_arg = input_tensor
+                    sc = sendcounts_rows_list
+                    rc = recvcounts_rows_list
+                elif args.library.startswith("pccl"):
                     # SCRIPT0: use all_to_allv_2D (2D + row counts)
                     func = all_to_allv_withcomm
                     # func = all_to_allv_2D
@@ -527,8 +568,17 @@ if __name__ == "__main__":
                 })
 
             except Exception as e:
-                if rank == 0:
-                    print(f"Error processing cycle {cycle_idx + 1}: {e}")
+                # Print from EVERY rank and abort. Reporting only on rank 0 and
+                # then continuing turns a failure on any other rank into a
+                # job-wide hang with no output: that rank leaves the collective
+                # while the rest stay blocked inside RCCL.
+                import traceback
+                print(f"[rank {rank}] Error processing cycle {cycle_idx + 1}: {e}",
+                      flush=True)
+                traceback.print_exc()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                MPI.COMM_WORLD.Abort(1)
                 all_results.append({
                     "cycle_idx": cycle_idx,
                     "elapsed_time": 0.0,
@@ -543,8 +593,8 @@ if __name__ == "__main__":
             prof.stop()
             if rank == 0:
                 # Save profiling results
-                prof.export_chrome_trace(f"profile_{args.library}_in.json")
-                print(f"Profile saved to profile_{args.library}.json")
+                prof.export_chrome_trace(f"profile_{library_label}_in.json")
+                print(f"Profile saved to profile_{library_label}_in.json")
 
 
 

@@ -30,7 +30,24 @@ def time_something(fn, *args, warmup_iters=5, timed_iters=20, prof=None, **kwarg
             prof.step()
     end_event.record()
     torch.cuda.synchronize()
-    return start_event.elapsed_time(end_event) / timed_iters
+    elapsed_ms = start_event.elapsed_time(end_event) / timed_iters
+
+    # A skewed all-to-all has different local completion times. UnifiedV's
+    # required end barrier makes every rank observe the slowest participant,
+    # while native RCCL may let a lightly loaded rank finish earlier. SABRE
+    # previously printed rank 0's local time, which compared those different
+    # completion semantics. Reduce outside the CUDA-event window so every arm
+    # reports the maximum rank-local mean without charging the reduction.
+    if dist.is_available() and dist.is_initialized():
+        elapsed = torch.tensor(
+            [elapsed_ms],
+            dtype=torch.float64,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        elapsed_ms = float(elapsed.item())
+
+    return elapsed_ms
 
 def allclose(x, y, pct=2.0):
     mask = torch.isclose(x, y, rtol=1e-5)

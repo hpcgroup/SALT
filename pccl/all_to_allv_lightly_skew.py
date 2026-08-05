@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 from mpi4py import MPI
@@ -5,6 +6,29 @@ import numpy as np
 from typing import Optional, Union, List, Dict, Tuple
 from .request import Request
 from .process_groups import ProcessGroups
+from .build_kernels import get_pccl_extension
+
+# Diagnostic switch, OFF by default and a no-op when off.
+_TRACE = os.environ.get("PCCL_TRACE", "0") not in ("0", "", "no")
+
+
+def _trace(phase: str):
+    """Drain the device and report, from every rank, that a phase finished.
+
+    all_to_allv_2D below runs five private streams and drives two RCCL
+    communicators at once, so a stall inside it shows up as a whole job sitting
+    silent with no idea which collective is stuck. With PCCL_TRACE=1 this turns
+    that into "phase X on rank Y never returned".
+
+    It deliberately destroys the algorithm's stream overlap, so it is also the
+    experiment: if the hang goes away with PCCL_TRACE=1, the cause is the
+    concurrent use of the inner and outer communicators, not any single phase.
+    Never leave it on for a timing run.
+    """
+    if not _TRACE:
+        return
+    torch.cuda.synchronize()
+    print(f"[pccl-trace rank={dist.get_rank()}] {phase}", flush=True)
 # Note: To avoid circular dependencies, the sameinput/sameoutput implementations
 # are not imported at the module level; they are lazily imported inside conditional branches.
 
@@ -26,7 +50,7 @@ def _all_to_allv(
         if use_pccl_cpp_backend:
 
             # Use PCCL C++ backend's NCCL point-to-point implementation for optimal performance
-            import pccl as pccl_cpp
+            pccl_cpp = get_pccl_extension()
             from .nccl_comm import CommHandler
             nccl_comm = CommHandler.get_communicator_from_process_group(group)
 
@@ -365,6 +389,8 @@ def all_to_allv_2D(output_tensor: torch.Tensor,
             recv_displs=stage1_recv_displs
         )
 
+    _trace("stage1 inter-node exchange (outer comm)")
+
     # ==================================================================================
     # PHASE 1: Data Reorganization by Outer Group (Optimized with Streams + Pre-computed Offsets)
     # ==================================================================================
@@ -404,6 +430,8 @@ def all_to_allv_2D(output_tensor: torch.Tensor,
                     )
                     write_offset += count
         e_reorg1_done.record(s_reorg1)
+
+    _trace("phase1 reorg by outer group")
 
     # ==================================================================================
     # PHASE 2: Intra-Node All-to-Allv (Proxy Aggregation)
@@ -462,6 +490,8 @@ def all_to_allv_2D(output_tensor: torch.Tensor,
             use_pccl_cpp_backend=use_pccl_cpp_backend
         )
         e_intra_done.record(s_intra)
+
+    _trace("phase2 intra-node all_to_allv (inner comm)")
 
     # ==================================================================================
     # PHASE 3: Data Reorganization by Destination Node (Optimized with Pre-computed Offsets)
@@ -568,6 +598,8 @@ def all_to_allv_2D(output_tensor: torch.Tensor,
                     send_write_positions[dest_node] += count
         e_reorg3_done.record(s_reorg3)
 
+    _trace("phase3 reorg by destination node")
+
     if sendbuf2_size > 0:
         for dest_node in range(inter_node_group_size):
             assert send_write_positions[dest_node] == stage2_send_displs[dest_node] + inter_sendcounts2[dest_node], (
@@ -623,6 +655,7 @@ def all_to_allv_2D(output_tensor: torch.Tensor,
         stage1_req.wait()
     except Exception:
         pass
+    _trace("phase4 stage2 inter-node exchange (outer comm) + scatter")
     return None
 
 

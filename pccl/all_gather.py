@@ -8,6 +8,7 @@ from mpi4py import MPI
 from typing import List, Optional, Union
 from .request import Request
 from .process_groups import ProcessGroups
+from .build_kernels import get_pccl_extension
 import numpy as np
 from .utils import _torch_to_mpi
 
@@ -113,7 +114,7 @@ def _all_gather(
         # make sure that the cpu is synchronized with the current stream
         if use_rd:
             if use_pccl_cpp_backend:
-                import pccl as pccl_cpp
+                pccl_cpp = get_pccl_extension()
                 request = pccl_cpp.all_gather_mpi(output_tensor, 
                                               input_tensor, 
                                               group,
@@ -157,5 +158,4 @@ def all_gather_2D(output_tensor: torch.Tensor,
 
     output_unpermuted = output_tensor.view(intra_node_group_size, inter_node_group_size, -1).transpose(0, 1).reshape(-1)
     output_tensor.copy_(output_unpermuted)
-
 

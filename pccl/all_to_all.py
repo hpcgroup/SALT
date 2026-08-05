@@ -6,6 +6,7 @@ from typing import Optional, Union
 from .request import Request
 from .process_groups import ProcessGroups
 from .nccl_comm import CommHandler, NCCLCommunicator
+from .build_kernels import get_pccl_extension
 
 def spread_out_all_to_all_mpi(output_tensor: torch.Tensor,
                               input_tensor: torch.Tensor,
@@ -110,7 +111,7 @@ def _all_to_all(
             nccl_comm.my_all_to_all(output_tensor, input_tensor)
             return None
         elif algorithm == "nccl" and use_pccl_cpp_backend:
-            import pccl as pccl_cpp
+            pccl_cpp = get_pccl_extension()
             from .nccl_comm import CommHandler
             # Handle case where group is None (use default process group)
             if group is None:
@@ -128,7 +129,7 @@ def _all_to_all(
             return request
         elif use_pccl_cpp_backend and algorithm in ["spread_out", "pairwise_exchange", "bruck", "radix_bruck", "uniform_modified_radix_bruck"] and not is_intra_node:
             # Use NCCL P2P algorithms for supported algorithms with NCCL groups
-            import pccl as pccl_cpp
+            pccl_cpp = get_pccl_extension()
             from .nccl_comm import CommHandler
             # Handle case where group is None (use default process group)
             if group is None:
@@ -175,7 +176,7 @@ def _all_to_all(
             algorithm = "bruck"
         
         if use_pccl_cpp_backend:
-            import pccl as pccl_cpp
+            pccl_cpp = get_pccl_extension()
             if algorithm == "radix_bruck" or algorithm == "uniform_modified_radix_bruck":
                 # Calculate default radix as sqrt(group_size) if not specified
                 if radix == -1:

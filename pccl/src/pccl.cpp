@@ -598,12 +598,16 @@ void all_to_allv_mpi(const torch::Tensor& output_tensor,
 
 }
 
-void all_to_allv_nccl_p2p(const torch::Tensor& output_tensor, 
+// Element counts and displacements are int64_t.  As int, pybind11 rejects any
+// element displacement past INT_MAX, which is only a 4 GiB fp16 buffer -- close
+// enough to the 2.86 GiB this bench already reaches that it is worth widening
+// here rather than waiting for the TypeError.
+void all_to_allv_nccl_p2p(const torch::Tensor& output_tensor,
                           const torch::Tensor& input_tensor,
-                          const std::vector<int>& sendcounts,
-                          const std::vector<int>& recvcounts,
-                          const std::vector<int>& send_displs,
-                          const std::vector<int>& recv_displs,
+                          const std::vector<int64_t>& sendcounts,
+                          const std::vector<int64_t>& recvcounts,
+                          const std::vector<int64_t>& send_displs,
+                          const std::vector<int64_t>& recv_displs,
                           py::object nccl_comm_obj,
                           int rank,
                           int size)
@@ -628,15 +632,19 @@ void all_to_allv_nccl_p2p(const torch::Tensor& output_tensor,
     // Get dtype size for generic handling
     int dtype_size = output_tensor.element_size();
     
-    // Convert sendcounts and recvcounts to byte counts
-    std::vector<int> send_bytes(size), recv_bytes(size);
-    std::vector<int> send_byte_displs(size), recv_byte_displs(size);
-    
+    // Convert sendcounts and recvcounts to byte counts.  These are int64_t and
+    // the multiply is widened before it happens: the element displacements come
+    // in as int, so `send_displs[i] * dtype_size` is an int multiply that wraps
+    // negative once a buffer passes 2 GiB, which the highly-skewed proxy path
+    // does whenever one destination pulls more than that from a node.
+    std::vector<int64_t> send_bytes(size), recv_bytes(size);
+    std::vector<int64_t> send_byte_displs(size), recv_byte_displs(size);
+
     for (int i = 0; i < size; i++) {
-        send_bytes[i] = sendcounts[i] * dtype_size;
-        recv_bytes[i] = recvcounts[i] * dtype_size;
-        send_byte_displs[i] = send_displs[i] * dtype_size;
-        recv_byte_displs[i] = recv_displs[i] * dtype_size;
+        send_bytes[i] = static_cast<int64_t>(sendcounts[i]) * dtype_size;
+        recv_bytes[i] = static_cast<int64_t>(recvcounts[i]) * dtype_size;
+        send_byte_displs[i] = static_cast<int64_t>(send_displs[i]) * dtype_size;
+        recv_byte_displs[i] = static_cast<int64_t>(recv_displs[i]) * dtype_size;
     }
 
     // Get NCCL communicator from Python object

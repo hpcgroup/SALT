@@ -121,7 +121,6 @@ class ProcessGroups:
                     this_inner_group = dist.new_group(ranks=ranks, backend="nccl")
                     if rank in ranks:
                         inner_group = this_inner_group
-                        inner_group_idx = CommHandler.create_communicator_from_process_group(this_inner_group)
                 
         elif inner_group_backend == "mpi":
             color = rank // intra_group_size # unique color for each node 
@@ -139,7 +138,6 @@ class ProcessGroups:
                     this_outer_group = dist.new_group(ranks=ranks, backend="nccl")
                     if rank in ranks:
                         outer_group = this_outer_group
-                        outer_group_idx = CommHandler.create_communicator_from_process_group(this_outer_group)
 
         elif outer_group_backend == "mpi":
             # second term advances the color by the number of process per node in each 2d group
@@ -152,6 +150,18 @@ class ProcessGroups:
             raise RuntimeError("Failed to create the inner group for the current process.")
         if outer_group is None:
             raise RuntimeError("Failed to create the outer group for the current process.")
+
+        # All ranks must create every torch process group in the same global
+        # order.  Do not initialize a custom RCCL communicator from inside the
+        # new_group loops: group members would block in subgroup collectives and
+        # ncclCommInitRank while nonmembers advanced to later new_group calls.
+        # That interleaving can leave only a subset of the world past setup.
+        # Finish the globally ordered group creation first, then initialize the
+        # two custom communicators in the same inner-then-outer order everywhere.
+        if inner_group_backend == "nccl":
+            CommHandler.create_communicator_from_process_group(inner_group)
+        if outer_group_backend == "nccl":
+            CommHandler.create_communicator_from_process_group(outer_group)
 
         groups = [inner_group, outer_group]
         return groups

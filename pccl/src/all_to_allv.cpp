@@ -87,12 +87,12 @@ void ncclSpreadOutAllToAllvGPU(void* output,
     }
 }
 
-void ncclAllToAllvGPU(void* output, 
-                    const void* input, 
-                    const int* send_bytes,
-                    const int* recv_bytes,
-                    const int* send_byte_displs,
-                    const int* recv_byte_displs,
+void ncclAllToAllvGPU(void* output,
+                    const void* input,
+                    const int64_t* send_bytes,
+                    const int64_t* recv_bytes,
+                    const int64_t* send_byte_displs,
+                    const int64_t* recv_byte_displs,
                     int rank,
                     int size,
                     ncclComm_t comm) {

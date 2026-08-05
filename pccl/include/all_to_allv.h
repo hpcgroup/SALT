@@ -4,6 +4,8 @@
 #include <mpi.h>
 #include <nccl.h>
 
+#include <cstdint>
+
 // NCCL P2P spread-out all-to-allv implementation  
 // Uses NCCL point-to-point send/recv operations with variable message sizes
 // Note: sendcounts, recvcounts, send_displs, recv_displs are in bytes, not elements
@@ -17,12 +19,15 @@ void ncclSpreadOutAllToAllvGPU(void* output,
                                int size,
                                ncclComm_t comm);
 
-void ncclAllToAllvGPU(void* output, 
-                    const void* input, 
-                    const int* send_bytes,
-                    const int* recv_bytes,
-                    const int* send_byte_displs,
-                    const int* recv_byte_displs,
+// Byte counts and byte displacements are int64_t: a rank's packed buffer in the
+// highly-skewed proxy path routinely passes 2 GiB, and an int byte displacement
+// wraps negative there and walks off the front of the buffer.
+void ncclAllToAllvGPU(void* output,
+                    const void* input,
+                    const int64_t* send_bytes,
+                    const int64_t* recv_bytes,
+                    const int64_t* send_byte_displs,
+                    const int64_t* recv_byte_displs,
                     int rank,
                     int size,
                     ncclComm_t comm);

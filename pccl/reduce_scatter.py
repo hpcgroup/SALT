@@ -8,6 +8,7 @@ from mpi4py import MPI
 from typing import List, Optional, Union
 from .request import Request
 from .process_groups import ProcessGroups
+from .build_kernels import get_pccl_extension
 import numpy as np
 from .utils import _torch_to_mpi
 
@@ -182,7 +183,7 @@ def _reduce_scatter(
     elif isinstance(group, MPI.Comm):
         # make sure that the cpu is synchronized with the current stream
         if use_pccl_cpp_backend:
-                import pccl as pccl_cpp
+                pccl_cpp = get_pccl_extension()
                 request = pccl_cpp.reduce_scatter_mpi(output_tensor, 
                                               input_tensor, 
                                               group,
@@ -233,7 +234,6 @@ def reduce_scatter_2D(output_tensor: torch.Tensor,
 
     # Step-2 inter-node 
     _reduce_scatter(output_tensor, output_intermediate, group.get_outer_group(), async_op=False, use_rh=use_rh, use_pccl_cpp_backend=use_pccl_cpp_backend)
-
 
 
 

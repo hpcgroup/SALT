@@ -5,6 +5,7 @@ import numpy as np
 from typing import Optional, Union, List, Dict, Tuple
 from .request import Request
 from .process_groups import ProcessGroups
+from .build_kernels import get_pccl_extension
 # Note: To avoid circular dependencies, sameinput/sameoutput implementations
 # are not imported at the module top level; they are lazily imported inside
 # conditional branches within functions.
@@ -25,7 +26,7 @@ def _all_to_allv(
         if use_pccl_cpp_backend:
 
             # Use PCCL C++ backend's NCCL point-to-point implementation for optimal performance
-            import pccl as pccl_cpp
+            pccl_cpp = get_pccl_extension()
             from .nccl_comm import CommHandler
             nccl_comm = CommHandler.get_communicator_from_process_group(group)
 

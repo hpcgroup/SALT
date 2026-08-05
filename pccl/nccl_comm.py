@@ -7,6 +7,7 @@
 import ctypes
 import torch
 import os
+from .build_kernels import get_pccl_extension
 # NCCL constants
 NCCL_UNIQUE_ID_BYTES = 128
 from torch._C import _nccl_version, _cuda_getDeviceCount
@@ -177,6 +178,11 @@ class CommHandler:
 # Communicator Class for NCCL and RCCL
 class NCCLCommunicator:
     def __init__(self, process_group: torch.distributed.ProcessGroup):
+        # The pybind NcclComm object owns and destroys the underlying handle.
+        # Initialize this before any operation that can raise so __del__ is
+        # also safe for partially constructed communicators.
+        self.comm = None
+
         # rank = torch.distributed.get_rank(process_group)
         # nranks = torch.distributed.get_world_size(process_group)
         # device = torch.cuda.current_device()
@@ -195,7 +201,7 @@ class NCCLCommunicator:
 
         # self.initialize_comm(unique_id, nranks, rank, device)
         
-        import pccl as pccl_cpp
+        pccl_cpp = get_pccl_extension()
         self.rank = torch.distributed.get_rank(process_group)
         self.nranks = torch.distributed.get_world_size(process_group)
         device = torch.cuda.current_device()
@@ -357,9 +363,10 @@ class NCCLCommunicator:
         return handle 
 
     def destroy(self):
-        if self.comm:
-            CommHandler.get_comm_lib().ncclCommDestroy(self.comm)
-            self.comm = None
+        # Dropping the pybind shared_ptr runs NcclComm::~NcclComm(), which
+        # calls ncclCommDestroy.  Passing that Python object to ctypes as if it
+        # were a raw ncclComm_t is invalid.
+        self.comm = None
 
     def __del__(self):
         self.destroy()

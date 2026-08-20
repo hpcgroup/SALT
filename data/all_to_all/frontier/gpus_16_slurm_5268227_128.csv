@@ -1,0 +1,2 @@
+cv,cycle_idx,gini,gpu_count,peak_to_mean,time_hier_profile_independent_r8,time_max_hier_profile_independent_r8,time_mean_hier_profile_independent_r8,time_p10_hier_profile_independent_r8,time_p90_hier_profile_independent_r8,timing_statistic_hier_profile_independent_r8
+1.505269,0,0.676307,16,5.746826,13.0657,104924.9062,20995.4397,12.8985,62960.2983,median-iter-max-rank

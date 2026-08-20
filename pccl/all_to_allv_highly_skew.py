@@ -751,7 +751,9 @@ def _execute_inter_node_balanced_transfer(
     inter_node_group_size: int,
     use_pccl_cpp_backend: bool = False,
     algorithm: str = "spread_out",
-    precomputed_actual_recv_counts: Optional[List[int]] = None) -> tuple:
+    precomputed_actual_recv_counts: Optional[List[int]] = None,
+    inter_node_backend: str = "pccl",
+    role: int = 0) -> tuple:
     
     # ========= Phase 1: Compute receive sizes (prefer precomputed values, no communication needed) =========
     assert precomputed_actual_recv_counts is not None, "precomputed_actual_recv_counts must be provided"
@@ -763,15 +765,27 @@ def _execute_inter_node_balanced_transfer(
     inter_recv_buffer = torch.empty(total_recv_size, dtype=packed_send_buffer.dtype,
                                    device=packed_send_buffer.device)
     
-    # Start async data transfer
-    data_request = None
-    data_request = _all_to_allv(
-            inter_recv_buffer, packed_send_buffer, 
+    # Stateful is host-asynchronous but stream-ordered: its call returns no
+    # torch.distributed Work handle and places a wait on the current HIP stream.
+    # Keep async_op=False at the Python adapter while retaining overlap with the
+    # host. The original PCCL/RCCL path continues to return an async request.
+    if inter_node_backend == "stateful":
+        from .unifiedv_a2a import _all_to_allv_unifiedv
+
+        data_request = _all_to_allv_unifiedv(
+            inter_recv_buffer, packed_send_buffer,
+            inter_send_counts, actual_recv_counts,
+            group=group, async_op=False, role=role)
+    elif inter_node_backend == "pccl":
+        data_request = _all_to_allv(
+            inter_recv_buffer, packed_send_buffer,
             inter_send_counts, actual_recv_counts,
             group, async_op=True,
             use_pccl_cpp_backend=True,
-            algorithm=algorithm
-        )
+            algorithm=algorithm)
+    else:
+        raise ValueError(
+            f"unsupported SABRE inter-node backend: {inter_node_backend}")
     
     # Wait for data transfer to complete
     if data_request is not None:
@@ -1112,7 +1126,9 @@ def all_to_allv_withcomm(output_tensor: torch.Tensor,
                            algorithm: str = "spread_out",
                            overload_threshold: float = 1.0,
                            split_threshold: float = 0.0,
-                           comm_matrix_rows: Optional[Union[List[List[int]], np.ndarray]] = None) -> torch.Tensor:
+                           comm_matrix_rows: Optional[Union[List[List[int]], np.ndarray]] = None,
+                           inter_node_backend: str = "pccl",
+                           role: int = 0) -> torch.Tensor:
     """
     Complete three-phase load-balanced all-to-allv implementation - main function.
 
@@ -1324,7 +1340,9 @@ def all_to_allv_withcomm(output_tensor: torch.Tensor,
         packed_send_buffer, inter_send_counts, group.get_outer_group(),
         inter_node_group_size,
         use_pccl_cpp_backend, algorithm,
-        precomputed_actual_recv_counts=precomputed_actual_recv_counts
+        precomputed_actual_recv_counts=precomputed_actual_recv_counts,
+        inter_node_backend=inter_node_backend,
+        role=role
     )
     
     # ==================== Phase 3: Intra-node Distribution and Final Assembly ====================

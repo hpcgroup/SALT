@@ -1,0 +1,3 @@
+cv,cycle_idx,gini,gpu_count,peak_to_mean,time_nccl,time_pccl_cpp_2D_spread_out,time_unifiedv
+2.105867,0,0.737889,64,13.235840,69.7058,42.6894,51.2573
+2.105867,1,0.737889,64,13.235840,72.9287,43.8808,51.8299

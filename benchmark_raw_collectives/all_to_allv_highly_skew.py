@@ -272,6 +272,31 @@ if __name__ == "__main__":
                         help="specify the machine you are running on. Will be used to create folders")
     parser.add_argument("--library", type=str,
                         choices=["pccl", "mpi", "nccl", "unifiedv"])
+    parser.add_argument("--result-label",
+                        type=str,
+                        default=None,
+                        help="CSV/timing label independent of --library (for "
+                             "configuration A/B runs of one implementation)")
+    parser.add_argument("--role-filter",
+                        type=str,
+                        choices=["all", "dispatch", "combine"],
+                        default="all",
+                        help="benchmark only payload cycles with this "
+                             "matrix-derived MoE role")
+    parser.add_argument("--timing-statistic",
+                        type=str,
+                        choices=["max-rank-mean", "median-iter-max-rank"],
+                        default="max-rank-mean",
+                        help="reported time statistic; the median mode first "
+                             "takes the maximum across ranks for each call")
+    parser.add_argument("--warmup-iters",
+                        type=int,
+                        default=5,
+                        help="warmup calls per retained payload cycle")
+    parser.add_argument("--timed-iters",
+                        type=int,
+                        default=20,
+                        help="measured calls per retained payload cycle")
     parser.add_argument("--pccl-disable-cpp-backend",
                     dest="use_pccl_cpp_backend",
                     action="store_false",
@@ -284,6 +309,12 @@ if __name__ == "__main__":
                         choices=["spread_out", "pairwise_sendrecv", "pairwise_exchange", "pairwise_scattered", "openmpi_pairwise", "openmpi_basic_linear", "openmpi_basic_inplace", "openmpi_inter", "openmpi_persistent"],
                         default="spread_out",
                         help="Choose the all-to-allv algorithm for PCCL")
+    parser.add_argument("--pccl-inter-node-backend",
+                        type=str,
+                        choices=["pccl", "stateful"],
+                        default="pccl",
+                        help="backend for SABRE-high's outer-communicator "
+                             "all-to-allv; intra-node phases remain PCCL/RCCL")
     # Fixed to bf16; pattern/size loop is no longer needed
     parser.add_argument("--profile",
                         action="store_true",
@@ -297,6 +328,12 @@ if __name__ == "__main__":
 
     if args.size_mb <= 0:
         parser.error("--size-mb must be positive")
+    if args.warmup_iters < 0:
+        parser.error("--warmup-iters must be nonnegative")
+    if args.timed_iters <= 0:
+        parser.error("--timed-iters must be positive")
+    if args.pccl_inter_node_backend != "pccl" and args.library != "pccl":
+        parser.error("--pccl-inter-node-backend only applies to --library pccl")
 
     # This switch controls PCCL's compiled backend, not the native MPI/RCCL or
     # unifiedv arms.  Keep direct invocations consistent with the job wrapper.
@@ -349,7 +386,10 @@ if __name__ == "__main__":
     if args.library == "pccl":
         backend_suffix = "cpp" if args.use_pccl_cpp_backend else "py"
         library_label_parts.extend([backend_suffix, "2D", algorithm])
-    library_label = "_".join(library_label_parts)
+        if args.pccl_inter_node_backend != "pccl":
+            library_label_parts.extend(
+                ["inter", args.pccl_inter_node_backend])
+    library_label = args.result_label or "_".join(library_label_parts)
 
     dtype = torch.bfloat16
     dtype_bytes = torch.tensor([], dtype=dtype).element_size()
@@ -422,19 +462,6 @@ if __name__ == "__main__":
                 sendcounts_rows_list = [int(x) for x in sendcounts_rows]
                 recvcounts_rows_list = [int(x) for x in recvcounts_rows]
 
-                # Gold standard: use 1D flattened reference implementation, passing element counts
-                if args.test:
-                    if rank == 0:
-                        print("Correctness reference: start", flush=True)
-                    flat_sendcounts = [int(x) * hidden for x in sendcounts_rows_list]
-                    flat_recvcounts = [int(x) * hidden for x in recvcounts_rows_list]
-                    gold_input = input_tensor.view(-1)
-                    output_tensor_gold = create_gold_standard_alltoallv(gold_input, flat_sendcounts, flat_recvcounts, args.library)
-                    torch.cuda.synchronize()
-                    MPI.COMM_WORLD.Barrier()
-                    if rank == 0:
-                        print("Correctness reference: complete", flush=True)
-
                 # Build the global communication matrix for the current cycle (in row counts, unscaled)
                 # Shape: [world_size, world_size]; row r is the input_split_sizes of rank r
                 current_cycle = cycles[cycle_idx]
@@ -466,6 +493,7 @@ if __name__ == "__main__":
                 cv_out = _cv(send_totals)
                 cv_in = _cv(recv_totals)
                 cv_val = max(cv_in, cv_out)
+                cycle_role = "dispatch" if cv_out <= cv_in else "combine"
 
                 def _gini(vec):
                     n = vec.size
@@ -480,10 +508,44 @@ if __name__ == "__main__":
                 gini_in = _gini(recv_totals)
                 gini_val = max(gini_in, gini_out)
 
+                # Every rank parses the same captured matrix, so this branch is
+                # collective-aligned. In particular, HIER is a dispatch-only
+                # contender; do not execute or average its combine transpose.
+                if args.role_filter != "all" and cycle_role != args.role_filter:
+                    if rank == 0:
+                        print(f"Skipping Cycle {cycle_idx + 1}: role={cycle_role}, "
+                              f"filter={args.role_filter}")
+                    continue
+
+                # Gold standard: use 1D flattened reference implementation,
+                # passing element counts. Apply the role filter first so a
+                # skipped cycle does not run an unrelated RCCL reference.
+                if args.test:
+                    if rank == 0:
+                        print("Correctness reference: start", flush=True)
+                    flat_sendcounts = [int(x) * hidden for x in sendcounts_rows_list]
+                    flat_recvcounts = [int(x) * hidden for x in recvcounts_rows_list]
+                    gold_input = input_tensor.view(-1)
+                    output_tensor_gold = create_gold_standard_alltoallv(
+                        gold_input, flat_sendcounts, flat_recvcounts,
+                        args.library)
+                    torch.cuda.synchronize()
+                    MPI.COMM_WORLD.Barrier()
+                    if rank == 0:
+                        print("Correctness reference: complete", flush=True)
+
                 kwargs = {"use_pccl_cpp_backend": args.use_pccl_cpp_backend}
                 if args.library.startswith("pccl"):
                     kwargs["algorithm"] = algorithm
                     kwargs["comm_matrix_rows"] = comm_matrix_rows
+                    kwargs["inter_node_backend"] = \
+                        args.pccl_inter_node_backend
+                    if args.pccl_inter_node_backend == "stateful":
+                        # The original matrix defines the MoE leg even though
+                        # SABRE balances the outer-communicator traffic before
+                        # handing it to Stateful.
+                        kwargs["role"] = role_for_matrix(
+                            send_totals, recv_totals)
                 if args.library.startswith("unifiedv"):
                     # Per-leg backend from the matrix, NOT from the `direction`
                     # column: direction is forward/backward PASS, and a backward
@@ -524,15 +586,19 @@ if __name__ == "__main__":
                     rc = [x * hidden for x in recvcounts_rows_list]
 
 
-                elapsed_time = time_something(func,
-                                            out_arg,
-                                            in_arg,
-                                            sc,
-                                            rc,
-                                            group=pg,
-                                            warmup_iters=5, timed_iters=20,
-                                            prof=prof,
-                                            **kwargs)
+                elapsed_time, timing_stats = time_something(
+                    func,
+                    out_arg,
+                    in_arg,
+                    sc,
+                    rc,
+                    group=pg,
+                    warmup_iters=args.warmup_iters,
+                    timed_iters=args.timed_iters,
+                    prof=prof,
+                    timing_statistic=args.timing_statistic,
+                    return_stats=True,
+                    **kwargs)
 
                 # Correctness test
                 cycle_passed = True
@@ -556,12 +622,25 @@ if __name__ == "__main__":
                             print(f"Rank {rank} - Max relative difference: {max_rel_diff}")
 
                 if rank == 0:
-                    print(f"Cycle {cycle_idx + 1} completed: {elapsed_time:.2f}ms, peak_to_mean={peak_to_mean}, rows_out={out_rows}, hidden={hidden}")
+                    timing_detail = f"mean={timing_stats['mean_ms']:.2f}ms"
+                    if timing_stats["median_ms"] is not None:
+                        timing_detail += (
+                            f", p10={timing_stats['p10_ms']:.2f}ms"
+                            f", p90={timing_stats['p90_ms']:.2f}ms"
+                            f", max={timing_stats['max_ms']:.2f}ms"
+                        )
+                    print(
+                        f"Cycle {cycle_idx + 1} completed: {elapsed_time:.2f}ms, "
+                        f"statistic={args.timing_statistic}, {timing_detail}, "
+                        f"role={cycle_role}, peak_to_mean={peak_to_mean}, "
+                        f"rows_out={out_rows}, hidden={hidden}"
+                    )
 
                 # Store results
                 all_results.append({
                     "cycle_idx": cycle_idx,
                     "elapsed_time": elapsed_time,
+                    "timing_stats": timing_stats,
                     "peak_to_mean": peak_to_mean,
                     "cv": cv_val,
                     "gini": gini_val
@@ -614,7 +693,16 @@ if __name__ == "__main__":
                         existing_data[key] = row
 
             all_columns = set(base_columns)
-            all_columns.update({"cycle_idx", current_library_column, "peak_to_mean", "cv", "gini"})
+            timing_statistic_column = f"timing_statistic_{library_label}"
+            timing_mean_column = f"time_mean_{library_label}"
+            timing_p10_column = f"time_p10_{library_label}"
+            timing_p90_column = f"time_p90_{library_label}"
+            timing_max_column = f"time_max_{library_label}"
+            all_columns.update({
+                "cycle_idx", current_library_column, "peak_to_mean", "cv",
+                "gini", timing_statistic_column, timing_mean_column,
+                timing_p10_column, timing_p90_column, timing_max_column,
+            })
             all_columns.update(existing_columns)
 
             for result in all_results:
@@ -627,6 +715,16 @@ if __name__ == "__main__":
                     },
                 )
                 row_data[current_library_column] = f"{result['elapsed_time']:.4f}"
+                stats = result.get("timing_stats", {})
+                row_data[timing_statistic_column] = stats.get("statistic", "")
+                for column, stat_key in (
+                    (timing_mean_column, "mean_ms"),
+                    (timing_p10_column, "p10_ms"),
+                    (timing_p90_column, "p90_ms"),
+                    (timing_max_column, "max_ms"),
+                ):
+                    value = stats.get(stat_key)
+                    row_data[column] = "" if value is None else f"{value:.4f}"
                 if isinstance(result.get("peak_to_mean"), (int, float)):
                     row_data["peak_to_mean"] = f"{result['peak_to_mean']:.6f}"
                 elif "peak_to_mean" not in row_data:
@@ -649,7 +747,11 @@ if __name__ == "__main__":
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(
-                    existing_data[k] for k in sorted(existing_data.keys(), key=lambda x: int(x) if str(x).isdigit() else x)
+                    existing_data[k] for k in sorted(
+                        existing_data.keys(),
+                        key=lambda x: ((0, int(x)) if str(x).isdigit()
+                                       else (1, str(x))),
+                    )
                 )
 
             # Summary statistics

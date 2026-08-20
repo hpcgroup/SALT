@@ -1,0 +1,2 @@
+cv,cycle_idx,gini,gpu_count,peak_to_mean,time_hier,time_max_hier,time_mean_hier,time_p10_hier,time_p90_hier,timing_statistic_hier
+1.505269,0,0.676307,16,5.746826,13.6245,14.1916,13.6245,13.1708,14.0781,median-iter-max-rank
